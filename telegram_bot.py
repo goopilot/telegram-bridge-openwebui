@@ -29,6 +29,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import os
@@ -803,7 +804,9 @@ class SessionStore:
     def __init__(self, path: str) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._write_lock = threading.Lock()
+        self._save_timer: Optional[threading.Timer] = None
         self._data: dict[str, Any] = self._load()
         # Ensure subkeys exist
         self._data.setdefault("sessions", {})
@@ -848,11 +851,26 @@ class SessionStore:
                 log.warning("Could not persist migration: %s", e)
         return data
 
-    def _save(self) -> None:
+    def _save(self, *, debounce: bool = False) -> None:
+        if debounce:
+            if self._save_timer is None:
+                self._save_timer = threading.Timer(0.5, self._flush_debounced_save)
+                self._save_timer.daemon = True
+                self._save_timer.start()
+            return
+        self._write_snapshot(json.dumps(self._data, indent=2))
+
+    def _flush_debounced_save(self) -> None:
+        with self._lock:
+            self._save_timer = None
+        self._write_snapshot(snapshot)
+
+    def _write_snapshot(self, snapshot: str) -> None:
         try:
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self._data, indent=2))
-            tmp.replace(self.path)
+            with self._write_lock:
+                tmp = self.path.with_suffix(".tmp")
+                tmp.write_text(snapshot)
+                tmp.replace(self.path)
         except Exception as e:
             log.warning("Could not save sessions: %s", e)
 
@@ -892,7 +910,12 @@ class SessionStore:
                 "telegram_chat_id": str(telegram_chat_id),
                 "owui_chat_id": owui_chat_id,
             }
-            self._save()
+            # Bound the on-disk routing table and batch writes. The in-memory
+            # route is available immediately for replies to newly sent messages.
+            outbound = self._data["outbound"]
+            while len(outbound) > 2000:
+                outbound.pop(next(iter(outbound)))
+            self._save(debounce=True)
 
     def lookup_outbound(
         self, telegram_chat_id: int | str, telegram_message_id: int
@@ -926,6 +949,9 @@ class SessionStore:
                 "telegram_message_id": telegram_message_id,
                 "owui_chat_id": owui_chat_id,
             }
+            # This single per-turn pointer is read immediately by a new turn
+            # and is small; keep its persistence synchronous. Per-message
+            # outbound records above remain batched.
             self._save()
 
     def get_last_outbound_for(
@@ -1152,7 +1178,7 @@ class TelegramChatUpdateProcessor(BaseUpdateProcessor):
 
     def __init__(self, max_concurrent_updates: int) -> None:
         super().__init__(max_concurrent_updates)
-        self._chat_locks: dict[int, asyncio.Lock] = {}
+        self._chat_locks: dict[int, tuple[asyncio.Lock, int]] = {}
         self._execution_slots = asyncio.Semaphore(max_concurrent_updates)
 
     # Queue by chat before acquiring an execution slot; the base implementation
@@ -1164,35 +1190,48 @@ class TelegramChatUpdateProcessor(BaseUpdateProcessor):
         chat_id = getattr(effective_chat, "id", None)
         effective_user = getattr(update, "effective_user", None)
         user_id = getattr(effective_user, "id", None)
-        target_chat_id = (
-            _resolve_target_chat_id(update, user_id)
-            if user_id is not None
-            else None
-        )
-
-        if target_chat_id is not None:
-            async with _openwebui_chat_lock(target_chat_id):
-                if chat_id is not None:
-                    telegram_lock = self._chat_locks.setdefault(chat_id, asyncio.Lock())
-                    async with telegram_lock:
-                        async with self._execution_slots:
-                            await coroutine
-                    return
-                async with self._execution_slots:
-                    await coroutine
-            return
-
-        if chat_id is not None:
-            lock = self._chat_locks.get(chat_id)
-            if lock is None:
-                lock = asyncio.Lock()
-                self._chat_locks[chat_id] = lock
-            async with lock:
-                async with self._execution_slots:
-                    await coroutine
-            return
-        async with self._execution_slots:
+        # Rejected users must not populate either lock registry.
+        if user_id is not None and user_id not in ALLOWED_USER_IDS:
             await coroutine
+            return
+
+        if chat_id is None:
+            await self._run_with_route_lock(update, user_id, coroutine)
+            return
+
+        lock, users = self._chat_locks.get(chat_id, (None, 0))
+        if lock is None:
+            lock = asyncio.Lock()
+        self._chat_locks[chat_id] = (lock, users + 1)
+        try:
+            async with lock:
+                await self._run_with_route_lock(update, user_id, coroutine)
+        finally:
+            current_lock, users = self._chat_locks[chat_id]
+            if users <= 1:
+                self._chat_locks.pop(chat_id, None)
+            else:
+                self._chat_locks[chat_id] = (current_lock, users - 1)
+
+    async def _run_with_route_lock(
+        self, update: object, user_id: Optional[int], coroutine: Awaitable[Any]
+    ) -> None:
+        target_chat_id = _resolved_target_chat_id.get()
+        if target_chat_id is _unresolved_target:
+            target_chat_id = (
+                _resolve_target_chat_id(update, user_id) if user_id is not None else None
+            )
+        token = _resolved_target_chat_id.set(target_chat_id)
+        try:
+            if target_chat_id is not None:
+                async with _openwebui_chat_lock(target_chat_id):
+                    async with self._execution_slots:
+                        await coroutine
+            else:
+                async with self._execution_slots:
+                    await coroutine
+        finally:
+            _resolved_target_chat_id.reset(token)
 
     async def do_process_update(
         self, update: object, coroutine: Awaitable[Any]
@@ -1211,13 +1250,21 @@ class _ReentrantAsyncLock:
         self._lock = asyncio.Lock()
         self._owner: Optional[asyncio.Task[Any]] = None
         self._depth = 0
+        self._users = 0
 
     async def __aenter__(self) -> "_ReentrantAsyncLock":
         task = asyncio.current_task()
         if task is not None and task is self._owner:
             self._depth += 1
             return self
-        await self._lock.acquire()
+        self._users += 1
+        try:
+            await self._lock.acquire()
+        except BaseException:
+            self._users -= 1
+            if self._users == 0 and _openwebui_chat_locks.get(self._chat_id) is self:
+                _openwebui_chat_locks.pop(self._chat_id, None)
+            raise
         self._owner = task
         self._depth = 1
         return self
@@ -1227,15 +1274,23 @@ class _ReentrantAsyncLock:
         if self._depth == 0:
             self._owner = None
             self._lock.release()
+            self._users -= 1
+            if self._users == 0 and _openwebui_chat_locks.get(self._chat_id) is self:
+                _openwebui_chat_locks.pop(self._chat_id, None)
 
 
 _openwebui_chat_locks: dict[str, _ReentrantAsyncLock] = {}
+_unresolved_target = object()
+_resolved_target_chat_id: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "resolved_target_chat_id", default=_unresolved_target
+)
 
 
 def _openwebui_chat_lock(chat_id: str) -> _ReentrantAsyncLock:
     lock = _openwebui_chat_locks.get(chat_id)
     if lock is None:
         lock = _ReentrantAsyncLock()
+        lock._chat_id = chat_id
         _openwebui_chat_locks[chat_id] = lock
     return lock
 
@@ -1560,7 +1615,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not text:
         return
 
-    target_chat_id = _resolve_target_chat_id(update, user.id)
+    target_chat_id = _resolved_target_chat_id.get()
+    if target_chat_id is _unresolved_target:
+        target_chat_id = _resolve_target_chat_id(update, user.id)
 
     await context.bot.send_chat_action(
         chat_id=update.effective_chat.id, action=ChatAction.TYPING
@@ -1715,6 +1772,7 @@ async def post_shutdown(app: Application) -> None:
             await task
         except asyncio.CancelledError:
             pass
+    await owui.aclose()
 
 
 def main() -> None:
@@ -1778,7 +1836,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    finally:
-        asyncio.run(owui.aclose())
+    main()

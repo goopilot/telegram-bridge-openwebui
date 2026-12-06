@@ -208,15 +208,20 @@ class UpdateConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     async def test_same_chat_waiters_do_not_consume_global_slots(self):
         processor = bridge.TelegramChatUpdateProcessor(2)
         first_started = asyncio.Event()
+        first_finished = asyncio.Event()
         release_first = asyncio.Event()
         same_chat_started = asyncio.Event()
         other_chat_started = asyncio.Event()
 
         async def first_turn():
             first_started.set()
-            await release_first.wait()
+            try:
+                await release_first.wait()
+            finally:
+                first_finished.set()
 
         async def same_chat_turn():
+            self.assertTrue(first_finished.is_set())
             same_chat_started.set()
 
         async def other_chat_turn():

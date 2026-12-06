@@ -194,6 +194,8 @@ python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 export $(grep -v '^#' .env | xargs)
+# Use a writable path for a local runtime (the Compose default is /app/data).
+export SESSIONS_FILE="$PWD/data/sessions.json"
 python telegram_bot.py
 ```
 
@@ -334,8 +336,8 @@ Install it in OWUI:
 3. Save and configure the **Valves**:
    - Set `bridge_url` for your deployment using the table below. Do not assume
      the default `host.docker.internal` address is reachable in every topology.
-   - `bridge_token` = the value of `BRIDGE_OUTBOUND_TOKEN` if configured on the
-     bridge; otherwise leave empty only for a trusted loopback/private network.
+   - `bridge_token` = the value of `BRIDGE_OUTBOUND_TOKEN`. Set the same token
+     in both places whenever another host or container can reach the listener.
    - `openwebui_url` = `https://openwebui.example.com` (your OWUI base URL)
    - For a single-user setup, `telegram_chat_id` can be empty; the bridge uses
      the sole ID in `ALLOWED_USER_IDS`.
@@ -345,14 +347,16 @@ Install it in OWUI:
 |---|---|---|
 | Both run locally on the Mac | Keep `OUTBOUND_LISTEN=127.0.0.1`; no port mapping | `http://127.0.0.1:8089` |
 | Bridge in Docker; Open WebUI on the Mac | Set `OUTBOUND_LISTEN=0.0.0.0`; publish `127.0.0.1:8089:8089` | `http://127.0.0.1:8089` |
-| Both run in Docker | Put both containers on the same private Docker network; set `OUTBOUND_LISTEN=0.0.0.0`; do not publish the port | `http://telegram-bridge:8089` (or the bridge's service name) |
+| Both run in Docker | Put both containers on the same private Docker network; set `OUTBOUND_LISTEN=0.0.0.0` and a shared `BRIDGE_OUTBOUND_TOKEN`; do not publish the port | `http://telegram-bridge:8089` (or the bridge's service name) |
 
 The included Compose file does not publish port 8089 by default. For the
 Docker-bridge/Mac-hosted-Open-WebUI option, add
 `127.0.0.1:8089:8089` to the bridge service's `ports` and set
 `OUTBOUND_LISTEN=0.0.0.0` in its environment. Keep the host binding on
 `127.0.0.1`; do not expose this endpoint publicly. Use a bearer token whenever
-the endpoint is reachable beyond the local machine.
+the endpoint is reachable from another host or container. A private Docker
+network does not replace the bearer token; only trusted same-host loopback may
+run without one.
 
 With this tool installed, OWUI agents can ping you on Telegram **and** when you reply, the bridge routes your reply back into the same chat the agent was working in.
 

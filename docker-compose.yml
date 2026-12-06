@@ -10,6 +10,7 @@ services:
       # If Open WebUI runs on the host (not in a sibling container),
       # host.docker.internal reaches it from inside the container.
       # On Linux you may need to add: extra_hosts: ["host.docker.internal:host-gateway"]
+      HEALTH_PORT: ${HEALTH_PORT:-8088}
       OPENWEBUI_BASE_URL: ${OPENWEBUI_BASE_URL:-http://host.docker.internal:3000}
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -17,12 +18,13 @@ services:
       # Health endpoint — bound to all interfaces so Docker healthcheck (which runs
       # *inside* the container's network namespace via `docker inspect`) works.
       # Safe to expose externally too: it's read-only and returns just the model name.
-      - "8088:8088"
-      # /api/outbound — bound to 127.0.0.1 INSIDE the container by default.
-      # The OWUI tool runs in Open WebUI (sibling container or host), so it can
-      # reach this on host.docker.internal:8089. Do NOT expose 8089 to the host.
-      # If you need to expose it (e.g. OWUI is on a different host), set
-      # OUTBOUND_LISTEN=0.0.0.0 and add a port mapping + bearer token.
+      - "127.0.0.1:${HEALTH_PORT:-8088}:${HEALTH_PORT:-8088}"
+      # /api/outbound — not published by default. For local Python + host
+      # Open WebUI, no Docker mapping is needed. For a Docker bridge + host
+      # Open WebUI, set OUTBOUND_LISTEN=0.0.0.0, add
+      # "127.0.0.1:8089:8089", and set BRIDGE_OUTBOUND_TOKEN. For two Docker
+      # services, use a shared private network and service DNS without a host
+      # port mapping. Never expose this endpoint publicly.
     volumes:
       # Persist chat sessions and the outbound message map across container restarts
       - ./data:/app/data
@@ -30,7 +32,7 @@ services:
       # Real OWUI reachability probe — not just env-var presence
       test:
         - CMD-SHELL
-        - "python -c \"import os, httpx, sys; r = httpx.get(os.environ['OPENWEBUI_BASE_URL'] + '/api/models', headers={'Authorization': 'Bearer ' + os.environ['OPENWEBUI_API_KEY']}, timeout=5); sys.exit(0 if r.status_code == 200 else 1)\""
+        - "python -c \"import os, httpx, sys; port=os.getenv('HEALTH_PORT','8088'); headers={'Authorization': 'Bearer ' + os.environ['OPENWEBUI_API_KEY']}; owui=httpx.get(os.environ['OPENWEBUI_BASE_URL'] + '/api/models', headers=headers, timeout=5); bridge=httpx.get('http://127.0.0.1:' + port + '/health', timeout=5); sys.exit(0 if owui.status_code == 200 and bridge.status_code == 200 else 1)\""
       interval: 30s
       timeout: 10s
       retries: 5

@@ -27,7 +27,7 @@ This bridge fills that gap. It runs as a small sidecar service that:
 - Creates real, persistent chats in Open WebUI via its native `/api/v1/chats/new` endpoint
 - Streams the model's reply back to Telegram with a clickable link to the conversation
 - Continues the same Open WebUI chat when you reply to one of the bot's messages
-- Resolves the right model automatically from your Open WebUI user settings
+- Uses the model ID configured in `DEFAULT_MODEL`
 
 The result: Telegram becomes a remote control for Open WebUI, and every chat you have over Telegram shows up in your sidebar with full history, tools, system prompts, and RAG — exactly as if you typed it in the web UI.
 
@@ -37,16 +37,16 @@ The result: Telegram becomes a remote control for Open WebUI, and every chat you
 - 🔁 **True two-way sync** — every Telegram reply becomes a user message in your Open WebUI chat history
 - 🔗 **Clickable backlinks** — every bot reply includes a `https://your-host/c/<chat-id>` link so you can jump straight back to the web UI
 - 🧬 **Agent continuity** — when an OWUI agent sends you a Telegram message, your reply continues *that* chat, not a new one (v1.2.0)
-- 🧠 **Auto model resolution** — env var → your OWUI default → first available. No more `Model not found`.
+- 🧠 **Model fidelity** — uses the selected Open WebUI model's own system prompt and generation settings
 - ⚡ **Streaming responses** — replies appear token-by-token in Telegram via `editMessageText`, throttled to respect rate limits
 - 📦 **Multi-message chunking** — long replies split at paragraph boundaries, not truncated
 - 🖼️ **Image support** — send a photo on Telegram, it gets uploaded to OWUI and attached to a new chat
-- 🎯 **Per-chat system prompt** — `/system <prompt>` to scope behavior per Telegram chat
+- 🎯 **Open WebUI prompt authority** — Telegram does not override the model's system prompt
 - 🧠 **Per-session model switching** — `/model <name>` to change models mid-conversation
 - 💾 **Persistent sessions** — chat pointers survive container restarts via a JSON file
 - 🩺 **HTTP `/health` endpoint** — for Docker healthchecks, Uptime Kuma, K8s liveness probes
-- 🔒 **Per-user allowlist** — lock the bot to your Telegram user ID only
-- 🛠️ **Tools pass-through** — Open WebUI tools (web search, knowledge bases, your `send_telegram` notifier) work in Telegram-initiated chats too
+- 🔒 **Required per-user allowlist** — native model tools are available only to allowlisted Telegram users
+- 🛠️ **Native tool execution** — passes configured model tool IDs/features to Open WebUI's saved-chat completion, including Workspace and exposed MCP tools
 - 🐳 **Tiny footprint** — `python:3.12-slim` base, runs on ~50 MB RAM
 
 ## How it works
@@ -74,7 +74,7 @@ The result: Telegram becomes a remote control for Open WebUI, and every chat you
 
 **Inbound** (phone → OWUI): Telegram updates → bridge → `/api/v1/chats/new` + `/api/chat/completions`. The bridge creates real, persistent chats.
 
-**Outbound** (OWUI → phone, optional): the companion `send_telegram` OWUI tool (in `owui_send_telegram_tool.py`) POSTs to the bridge's `/api/outbound`. The bridge forwards to Telegram **and remembers the `telegram_message_id → owui_chat_id` mapping** so when you reply to the agent's message, the bridge routes your reply back to the originating OWUI chat.
+**Outbound** (OWUI → phone, optional): the companion `send_telegram` OWUI tool (in `owui_send_telegram_tool.py`) POSTs to the bridge's `/api/outbound`. The bridge forwards to Telegram and remembers the `telegram_chat_id + telegram_message_id → owui_chat_id` route so replies are scoped to the correct recipient chat.
 
 | Event | Open WebUI call |
 |---|---|
@@ -86,9 +86,14 @@ The result: Telegram becomes a remote control for Open WebUI, and every chat you
 
 ## Quick start
 
+This bridge supports both Docker Compose and a local Python runtime. On the Mac
+described by the workspace architecture guide, the active setup is local Python
+supervised by launchd; Docker Compose is an alternative. Run only one instance
+for a bot token, since running multiple polling instances can cause conflicts.
+
 ### Prerequisites
 
-- A running [Open WebUI](https://github.com/open-webui/open-webui) instance (v0.4.0+)
+- A running [Open WebUI](https://github.com/open-webui/open-webui) instance (v0.13.5+)
 - A Telegram bot token (get one from [@BotFather](https://t.me/BotFather))
 - Your Telegram user ID (get it from [@userinfobot](https://t.me/userinfobot))
 - Docker + Docker Compose (or Python 3.12+ if you prefer to run it bare)
@@ -124,9 +129,9 @@ ALLOWED_USER_IDS=123456789
 | Remote server | `https://openwebui.your-domain.com` |
 | Both running bare metal | `http://localhost:3000` |
 
-`DEFAULT_MODEL` can be left empty — the bot will auto-resolve from your OWUI user settings.
+Set `DEFAULT_MODEL` to the exact Open WebUI model ID the bridge should use. The `/model` command remains available for an explicit temporary model switch.
 
-### 3. Run
+### 3. Run with Docker Compose
 
 ```bash
 docker compose up -d
@@ -141,8 +146,8 @@ docker compose logs -f telegram-bridge
 You should see:
 
 ```
-INFO  owui-telegram: Resolving model (env → user settings → first available)…
-INFO  owui-telegram: ✓ Model resolved: gpt-4o (from user settings (ui.models[0]))
+INFO  owui-telegram: Resolving DEFAULT_MODEL…
+INFO  owui-telegram: ✓ Model resolved: qwen3 (from env DEFAULT_MODEL)
 INFO  owui-telegram: Application started
 ```
 
@@ -159,9 +164,8 @@ All configuration is via environment variables (see [`.env.example`](.env.exampl
 | `TELEGRAM_BOT_TOKEN` | ✅ | — | Bot token from [@BotFather](https://t.me/BotFather) |
 | `OPENWEBUI_API_KEY` | ✅ | — | Open WebUI API key (Settings → Account → API Keys) |
 | `OPENWEBUI_BASE_URL` | | `http://localhost:3000` | Base URL of your Open WebUI instance |
-| `DEFAULT_MODEL` | | auto | Model to use. If empty, uses OWUI user default → first available |
-| `DEFAULT_SYSTEM_PROMPT` | | (none) | Per-chat system prompt applied to every Telegram message |
-| `ALLOWED_USER_IDS` | ⭐ | (all) | Comma-separated Telegram user IDs. **Strongly recommended.** |
+| `DEFAULT_MODEL` | ✅ | — | Exact model ID to use from Open WebUI |
+| `ALLOWED_USER_IDS` | ✅ | — | Comma-separated Telegram user IDs allowed to use the bot. Required because model tools execute with the bridge's Open WebUI account. |
 | `REQUEST_TIMEOUT` | | `120` | HTTP timeout in seconds for OWUI API calls |
 | `SESSIONS_FILE` | | `/app/data/sessions.json` | Persistent session storage path |
 | `LOG_LEVEL` | | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
@@ -170,23 +174,52 @@ All configuration is via environment variables (see [`.env.example`](.env.exampl
 | `WEBHOOK_PORT` | | `8089` | Port to listen on for Telegram webhooks |
 | `HEALTH_PORT` | | `8088` | Port for the HTTP `/health` endpoint |
 
-### Model auto-resolution chain
+### Model resolution
 
-When `DEFAULT_MODEL` is empty, the bot tries these in order:
+At startup the bridge validates that Open WebUI is version 0.13.5 or newer, then validates `DEFAULT_MODEL` against the models available to its API key. Older versions do not provide the saved-chat task contract required for native tool execution. If validation fails temporarily, readiness remains 503 while the bridge retries with backoff; it never silently chooses another model. The selected Open WebUI model supplies its system prompt and generation settings; the bridge reads its configured tool IDs, feature defaults, filters, and machine metadata for server-side tool execution.
 
-1. **`/api/v1/users/user/settings`** → reads `ui.models[0]` (your OWUI default)
-2. **`/api/models`** → picks the first available model
-3. **Fails loudly** at startup if neither yields a model — better than failing mid-conversation
+The bridge shows live saved-response snapshots when Open WebUI publishes partial
+deltas (for example, deployments with Redis-backed response state). On standalone
+Open WebUI deployments that publish no deltas, Telegram may remain on the
+processing placeholder until the saved assistant message reaches `done: true`;
+the final snapshot is then sent normally.
 
 ### Bare-metal / non-Docker run
+
+Use this option when Open WebUI and the bridge run directly on the same Mac.
+The macOS LaunchAgent described below supervises this local Python runtime.
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 export $(grep -v '^#' .env | xargs)
+# Use a writable path for a local runtime (the Compose default is /app/data).
+export SESSIONS_FILE="$PWD/data/sessions.json"
 python telegram_bot.py
 ```
+
+### macOS autostart with launchd
+
+The LaunchAgent runs the bridge's existing Python virtualenv and reads the
+private `.env` file at startup. It starts at user login, stays running while
+the `.env` file on `/Volumes/Data` is available, and writes logs under
+`~/Library/Logs/local-ai-agent/`.
+
+```bash
+sh ../launchd/start-telegram-bridge.sh
+launchctl list | grep com.local-ai-agent.telegram-bridge
+curl http://127.0.0.1:8088/health
+```
+
+Stop and remove the LaunchAgent with:
+
+```bash
+sh ../launchd/stop-telegram-bridge.sh
+```
+
+The LaunchAgent and wrapper are under `../launchd/` and use this machine's
+`/Volumes/Data` workspace path. Update their paths if the workspace is moved.
 
 ## Commands
 
@@ -197,9 +230,7 @@ python telegram_bot.py
 | `/id` | Show a link to the current chat |
 | `/model` | List available models + show current model |
 | `/model <name>` | Switch the active model mid-session |
-| `/system show` | Show the active system prompt for this chat |
-| `/system <prompt>` | Set a system prompt for this chat (persists) |
-| `/system clear` | Remove the system prompt (use OWUI default) |
+| `/system` | Explain that system prompts are managed by the active Open WebUI model |
 
 ### Conversation flow
 
@@ -227,7 +258,7 @@ Bot:        "This code reads a CSV file..."     ← image uploaded, new chat
 
 ```bash
 curl http://localhost:8088/health
-# {"status": "ok", "model": "gpt-4o (from user settings (ui.models[0]))"}
+# {"status": "ok", "model": "qwen3 (from env DEFAULT_MODEL)"}
 ```
 
 Returns `200` when the bot is fully initialized, `503` while still booting.
@@ -238,14 +269,15 @@ Returns `200` when the bot is fully initialized, `503` while still booting.
 
 1. Check `docker compose logs telegram-bridge` for errors.
 2. Verify `TELEGRAM_BOT_TOKEN` is correct — `/start` should always respond even if OWUI is down.
-3. Verify `ALLOWED_USER_IDS` contains your Telegram user ID. If empty, all users are allowed.
+3. Verify `ALLOWED_USER_IDS` contains your Telegram user ID. The bridge will not start without at least one allowlisted ID.
 
-### `❌ Open WebUI returned 400 — Model not found`
+### Open WebUI version is unsupported
 
-`DEFAULT_MODEL` is empty and auto-resolution picked a model ID that doesn't exist. Either:
-- Set a real `DEFAULT_MODEL` in `.env`, or
-- Configure your default model in Open WebUI (Settings → Interface → Default Model), or
-- Run `/model <existing-model-id>` in Telegram to override
+The bridge requires Open WebUI v0.13.5 or newer for saved-chat task polling and native tool execution. Upgrade Open WebUI, then check `/health` again.
+
+### Selected model unavailable
+
+Set `DEFAULT_MODEL` to a model ID available to the API key. The bridge does not select a model from user settings or silently choose another model. To intentionally switch models, use `/model <existing-model-id>`.
 
 ### `❌ Open WebUI returned 401`
 
@@ -288,7 +320,7 @@ python telegram_bot.py
 
 ## Security
 
-- **Always set `ALLOWED_USER_IDS`.** Without it, anyone who finds your bot can use it.
+- **Set `ALLOWED_USER_IDS`.** The bridge refuses to start without an allowlist because model tools execute with the bridge's Open WebUI account.
 - The bot reads/writes your Open WebUI data. Treat `OPENWEBUI_API_KEY` like a password.
 - The image runs as a non-root user (`uid 1000`) inside the container.
 - No data is logged except operational metadata (user IDs, error responses).
@@ -296,16 +328,35 @@ python telegram_bot.py
 
 ## Companion: OWUI `send_telegram` tool
 
-The repo ships a companion OWUI tool at [`owui_send_telegram_tool.py`](owui_send_telegram_tool.py). It defaults to **bridge mode** and POSTs to `bridge_url/api/outbound` (default `http://host.docker.internal:8089`). It falls back to direct Telegram Bot API calls if `bridge_url` is empty.
+The repo ships a companion OWUI tool at [`owui_send_telegram_tool.py`](owui_send_telegram_tool.py). It defaults to **bridge mode** and POSTs to `bridge_url/api/outbound`. Its code-level default is `http://host.docker.internal:8089`, which is not correct for every deployment; configure the URL using the table below. It falls back to direct Telegram Bot API calls if `bridge_url` is empty.
 
 Install it in OWUI:
 1. Workspace → Tools → + Create
 2. Paste the contents of `owui_send_telegram_tool.py`
 3. Save and configure the **Valves**:
-   - `bridge_url` = `http://host.docker.internal:8089` (default)
-   - `bridge_token` = leave empty unless you set `BRIDGE_OUTBOUND_TOKEN` on the bridge
+   - Set `bridge_url` for your deployment using the table below. Do not assume
+     the default `host.docker.internal` address is reachable in every topology.
+   - `bridge_token` = the value of `BRIDGE_OUTBOUND_TOKEN`. Set the same token
+     in both places whenever another host or container can reach the listener.
    - `openwebui_url` = `https://openwebui.example.com` (your OWUI base URL)
+   - For a single-user setup, `telegram_chat_id` can be empty; the bridge uses
+     the sole ID in `ALLOWED_USER_IDS`.
 4. Enable the tool on your model or per-chat
+
+| Bridge runtime and Open WebUI location | Bridge listener / networking | Tool `bridge_url` |
+|---|---|---|
+| Both run locally on the Mac | Keep `OUTBOUND_LISTEN=127.0.0.1`; no port mapping | `http://127.0.0.1:8089` |
+| Bridge in Docker; Open WebUI on the Mac | Set `OUTBOUND_LISTEN=0.0.0.0`; publish `127.0.0.1:8089:8089` | `http://127.0.0.1:8089` |
+| Both run in Docker | Put both containers on the same private Docker network; set `OUTBOUND_LISTEN=0.0.0.0` and a shared `BRIDGE_OUTBOUND_TOKEN`; do not publish the port | `http://telegram-bridge:8089` (or the bridge's service name) |
+
+The included Compose file does not publish port 8089 by default. For the
+Docker-bridge/Mac-hosted-Open-WebUI option, add
+`127.0.0.1:8089:8089` to the bridge service's `ports` and set
+`OUTBOUND_LISTEN=0.0.0.0` in its environment. Keep the host binding on
+`127.0.0.1`; do not expose this endpoint publicly. Use a bearer token whenever
+the endpoint is reachable from another host or container. A private Docker
+network does not replace the bearer token; only trusted same-host loopback may
+run without one.
 
 With this tool installed, OWUI agents can ping you on Telegram **and** when you reply, the bridge routes your reply back into the same chat the agent was working in.
 
@@ -336,7 +387,7 @@ docker pull nopenix/telegram-bridge-openwebui:latest
 
 ### v1.2.0
 - **`POST /api/outbound`** endpoint on the bridge — OWUI tool proxies here instead of calling Telegram directly
-- **`telegram_message_id → owui_chat_id` mapping** persisted in `sessions.json`
+- **Recipient-scoped `telegram_chat_id + telegram_message_id → owui_chat_id` mapping** persisted in `sessions.json`
 - **Reply routing** checks the outbound map first, so replies to agent-sent messages continue the agent's chat
 - One-time migration from v1.1's flat session layout
 - Optional bearer-token auth (`BRIDGE_OUTBOUND_TOKEN`) for cross-host deployments

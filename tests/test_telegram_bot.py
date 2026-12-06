@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import json
 import os
@@ -171,6 +172,156 @@ class RoutingTests(unittest.TestCase):
             )
 
 
+class UpdateConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def update(chat_id):
+        return type(
+            "UpdateStub",
+            (),
+            {"effective_chat": type("ChatStub", (), {"id": chat_id})()},
+        )()
+
+    async def test_same_chat_waiters_do_not_consume_global_slots(self):
+        processor = bridge.TelegramChatUpdateProcessor(2)
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        same_chat_started = asyncio.Event()
+        other_chat_started = asyncio.Event()
+
+        async def first_turn():
+            first_started.set()
+            await release_first.wait()
+
+        async def same_chat_turn():
+            same_chat_started.set()
+
+        async def other_chat_turn():
+            other_chat_started.set()
+
+        first = asyncio.create_task(
+            processor.process_update(self.update(1), first_turn())
+        )
+        await asyncio.wait_for(first_started.wait(), timeout=1)
+        same_chat = asyncio.create_task(
+            processor.process_update(self.update(1), same_chat_turn())
+        )
+        await asyncio.sleep(0)
+        other_chat = asyncio.create_task(
+            processor.process_update(self.update(2), other_chat_turn())
+        )
+        try:
+            await asyncio.wait_for(other_chat_started.wait(), timeout=1)
+            self.assertFalse(same_chat_started.is_set())
+        finally:
+            release_first.set()
+            await asyncio.gather(first, same_chat, other_chat)
+
+        self.assertTrue(same_chat_started.is_set())
+
+    async def test_newchat_waits_for_in_flight_turn_in_same_telegram_chat(self):
+        processor = bridge.TelegramChatUpdateProcessor(2)
+        turn_started = asyncio.Event()
+        release_turn = asyncio.Event()
+        user = type("UserStub", (), {"id": 12345})()
+
+        class MessageStub:
+            async def reply_text(self, text):
+                return None
+
+        update = type(
+            "UpdateStub",
+            (),
+            {
+                "effective_chat": type("ChatStub", (), {"id": 100})(),
+                "effective_user": user,
+                "message": MessageStub(),
+            },
+        )()
+        bridge.sessions.update(user.id, chat_id="before")
+
+        async def in_flight_turn():
+            turn_started.set()
+            await release_turn.wait()
+            bridge.sessions.remember_last_outbound_for(
+                user.id, 100, 25, "stale-turn"
+            )
+
+        async def reset_chat():
+            await bridge.cmd_newchat(update, object())
+
+        first = asyncio.create_task(processor.process_update(update, in_flight_turn()))
+        await asyncio.wait_for(turn_started.wait(), timeout=1)
+        reset = asyncio.create_task(processor.process_update(update, reset_chat()))
+        await asyncio.sleep(0)
+        self.assertEqual(bridge.sessions.get(user.id).chat_id, "before")
+
+        release_turn.set()
+        await asyncio.gather(first, reset)
+
+        self.assertIsNone(bridge.sessions.get_last_outbound_for(user.id, 100, 60))
+
+    async def test_same_openwebui_chat_turns_are_serialized_across_telegram_chats(self):
+        first_streaming = asyncio.Event()
+        release_first = asyncio.Event()
+        parent_calls = []
+        model = bridge.ResolvedModel("configured-model", "test")
+
+        async def get_parent(chat_id):
+            parent_calls.append(chat_id)
+            return f"parent-{len(parent_calls)}"
+
+        async def render(update, chat_id, assistant_message_id, stream):
+            if update.turn == "first":
+                first_streaming.set()
+                await release_first.wait()
+            return 500 if update.turn == "first" else 600
+
+        first_update = type("UpdateStub", (), {"turn": "first"})()
+        second_update = type("UpdateStub", (), {"turn": "second"})()
+        first_user = type("UserStub", (), {"id": 10})()
+        second_user = type("UserStub", (), {"id": 20})()
+
+        with (
+            patch.object(bridge.sessions, "update"),
+            patch.object(
+                bridge.owui, "get_current_message_id", new_callable=AsyncMock,
+                side_effect=get_parent,
+            ),
+            patch.object(
+                bridge.owui, "complete", new_callable=AsyncMock, return_value=object()
+            ) as complete,
+            patch.object(
+                bridge, "_stream_reply_to_telegram", side_effect=render
+            ),
+        ):
+            first = asyncio.create_task(
+                bridge._process_text_turn(
+                    first_update, first_user, "one", "shared-chat", model
+                )
+            )
+            await asyncio.wait_for(first_streaming.wait(), timeout=1)
+            second = asyncio.create_task(
+                bridge._process_text_turn(
+                    second_update, second_user, "two", "shared-chat", model
+                )
+            )
+            await asyncio.sleep(0)
+            self.assertEqual(parent_calls, ["shared-chat"])
+
+            release_first.set()
+            results = await asyncio.gather(first, second)
+
+        self.assertEqual(parent_calls, ["shared-chat", "shared-chat"])
+        self.assertEqual([result[1] for result in results], [500, 600])
+        self.assertEqual(
+            [
+                call.kwargs["user_message"]["parentId"]
+                for call in complete.await_args_list
+            ],
+            ["parent-1", "parent-2"],
+        )
+
+
 class AuthorizationTests(unittest.IsolatedAsyncioTestCase):
     async def test_empty_allowlist_denies_access_and_blocks_startup(self):
         called = False
@@ -280,6 +431,7 @@ class OpenWebUIRequestTests(unittest.IsolatedAsyncioTestCase):
         client = bridge.OpenWebUI("http://open-webui.test", "test-key")
         await client.aclose()
         history = {
+            "params": {"tool_approval_mode": "ask"},
             "history": {
                 "messages": {
                     "user-1": {
@@ -363,6 +515,7 @@ class OpenWebUIRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured_payload["features"], {"web_search": True})
         self.assertEqual(captured_payload["filter_ids"], ["filter-1"])
         self.assertEqual(captured_payload["machine_id"], "machine-1")
+        self.assertEqual(captured_payload["params"], {"tool_approval_mode": "ask"})
         self.assertNotIn("tools", captured_payload)
         self.assertEqual(
             [message["role"] for message in captured_payload["messages"]],
@@ -480,7 +633,14 @@ class OpenWebUIRequestTests(unittest.IsolatedAsyncioTestCase):
         messages = []
         incoming = FakeTelegramMessage()
         messages.append(incoming)
-        update = type("UpdateStub", (), {"message": incoming})()
+        update = type(
+            "UpdateStub",
+            (),
+            {
+                "message": incoming,
+                "effective_chat": type("ChatStub", (), {"id": 100})(),
+            },
+        )()
         final_snapshot = "R" * 3600
         previous_throttle = bridge.STREAM_THROTTLE
         bridge.STREAM_THROTTLE = 0
@@ -499,6 +659,74 @@ class OpenWebUIRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(placeholder.edits[-1], expected_chunks[0])
         self.assertNotIn("draft", placeholder.edits[-1])
         self.assertIn(expected_chunks[1], incoming.replies)
+
+    async def test_renderer_maps_placeholder_continuations_and_backlink(self):
+        class FakeTelegramMessage:
+            def __init__(self, fail_edits=False):
+                self.edits = []
+                self.replies = []
+                self.message_id = len(messages) + 1
+                self.fail_edits = fail_edits
+
+            async def edit_text(self, text, **kwargs):
+                self.edits.append(text)
+                if self.fail_edits:
+                    raise RuntimeError("edit failed")
+
+            async def reply_text(self, text, **kwargs):
+                self.replies.append(text)
+                message = FakeTelegramMessage()
+                messages.append(message)
+                return message
+
+        class FakeStream:
+            def __init__(self):
+                self.values = iter(["answer"])
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    return next(self.values)
+                except StopIteration:
+                    raise StopAsyncIteration
+
+        messages = []
+        incoming = FakeTelegramMessage()
+        messages.append(incoming)
+        update = type(
+            "UpdateStub",
+            (),
+            {
+                "message": incoming,
+                "effective_chat": type("ChatStub", (), {"id": 100})(),
+            },
+        )()
+        async def reply_text(text, **kwargs):
+            message = FakeTelegramMessage(fail_edits=len(messages) == 1)
+            messages.append(message)
+            return message
+
+        incoming.reply_text = reply_text
+        previous_throttle = bridge.STREAM_THROTTLE
+        bridge.STREAM_THROTTLE = 3600
+        try:
+            with patch.object(bridge.sessions, "remember_outbound") as remember:
+                await bridge._stream_reply_to_telegram(
+                    update, "chat-1", "assistant-1", FakeStream()
+                )
+        finally:
+            bridge.STREAM_THROTTLE = previous_throttle
+
+        self.assertEqual(
+            [call.args for call in remember.call_args_list],
+            [
+                (100, messages[1].message_id, "chat-1"),
+                (100, messages[2].message_id, "chat-1"),
+                (100, messages[3].message_id, "chat-1"),
+            ],
+        )
 
     async def test_model_resolution_retries_until_configured_model_is_available(self):
         previous_model = bridge._current_model

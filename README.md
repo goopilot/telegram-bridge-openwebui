@@ -86,6 +86,11 @@ The result: Telegram becomes a remote control for Open WebUI, and every chat you
 
 ## Quick start
 
+This bridge supports both Docker Compose and a local Python runtime. On the Mac
+described by the workspace architecture guide, the active setup is local Python
+supervised by launchd; Docker Compose is an alternative. Run only one instance
+for a bot token, since running multiple polling instances can cause conflicts.
+
 ### Prerequisites
 
 - A running [Open WebUI](https://github.com/open-webui/open-webui) instance (v0.13.5+)
@@ -126,7 +131,7 @@ ALLOWED_USER_IDS=123456789
 
 Set `DEFAULT_MODEL` to the exact Open WebUI model ID the bridge should use. The `/model` command remains available for an explicit temporary model switch.
 
-### 3. Run
+### 3. Run with Docker Compose
 
 ```bash
 docker compose up -d
@@ -180,6 +185,9 @@ processing placeholder until the saved assistant message reaches `done: true`;
 the final snapshot is then sent normally.
 
 ### Bare-metal / non-Docker run
+
+Use this option when Open WebUI and the bridge run directly on the same Mac.
+The macOS LaunchAgent described below supervises this local Python runtime.
 
 ```bash
 python -m venv .venv
@@ -318,16 +326,33 @@ python telegram_bot.py
 
 ## Companion: OWUI `send_telegram` tool
 
-The repo ships a companion OWUI tool at [`owui_send_telegram_tool.py`](owui_send_telegram_tool.py). It defaults to **bridge mode** and POSTs to `bridge_url/api/outbound` (default `http://host.docker.internal:8089`). It falls back to direct Telegram Bot API calls if `bridge_url` is empty.
+The repo ships a companion OWUI tool at [`owui_send_telegram_tool.py`](owui_send_telegram_tool.py). It defaults to **bridge mode** and POSTs to `bridge_url/api/outbound`. Its code-level default is `http://host.docker.internal:8089`, which is not correct for every deployment; configure the URL using the table below. It falls back to direct Telegram Bot API calls if `bridge_url` is empty.
 
 Install it in OWUI:
 1. Workspace → Tools → + Create
 2. Paste the contents of `owui_send_telegram_tool.py`
 3. Save and configure the **Valves**:
-   - `bridge_url` = `http://host.docker.internal:8089` (default)
-   - `bridge_token` = leave empty unless you set `BRIDGE_OUTBOUND_TOKEN` on the bridge
+   - Set `bridge_url` for your deployment using the table below. Do not assume
+     the default `host.docker.internal` address is reachable in every topology.
+   - `bridge_token` = the value of `BRIDGE_OUTBOUND_TOKEN` if configured on the
+     bridge; otherwise leave empty only for a trusted loopback/private network.
    - `openwebui_url` = `https://openwebui.example.com` (your OWUI base URL)
+   - For a single-user setup, `telegram_chat_id` can be empty; the bridge uses
+     the sole ID in `ALLOWED_USER_IDS`.
 4. Enable the tool on your model or per-chat
+
+| Bridge runtime and Open WebUI location | Bridge listener / networking | Tool `bridge_url` |
+|---|---|---|
+| Both run locally on the Mac | Keep `OUTBOUND_LISTEN=127.0.0.1`; no port mapping | `http://127.0.0.1:8089` |
+| Bridge in Docker; Open WebUI on the Mac | Set `OUTBOUND_LISTEN=0.0.0.0`; publish `127.0.0.1:8089:8089` | `http://127.0.0.1:8089` |
+| Both run in Docker | Put both containers on the same private Docker network; set `OUTBOUND_LISTEN=0.0.0.0`; do not publish the port | `http://telegram-bridge:8089` (or the bridge's service name) |
+
+The included Compose file does not publish port 8089 by default. For the
+Docker-bridge/Mac-hosted-Open-WebUI option, add
+`127.0.0.1:8089:8089` to the bridge service's `ports` and set
+`OUTBOUND_LISTEN=0.0.0.0` in its environment. Keep the host binding on
+`127.0.0.1`; do not expose this endpoint publicly. Use a bearer token whenever
+the endpoint is reachable beyond the local machine.
 
 With this tool installed, OWUI agents can ping you on Telegram **and** when you reply, the bridge routes your reply back into the same chat the agent was working in.
 

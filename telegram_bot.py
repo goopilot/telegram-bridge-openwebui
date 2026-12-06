@@ -36,6 +36,7 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -47,6 +48,7 @@ from telegram import Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.ext import (
     Application,
+    BaseUpdateProcessor,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -490,6 +492,11 @@ class OpenWebUI:
                 "follow_up_generation": False,
             },
         }
+        chat_params = chat.get("params")
+        if isinstance(chat_params, dict):
+            approval_mode = chat_params.get("tool_approval_mode")
+            if isinstance(approval_mode, str):
+                payload["params"] = {"tool_approval_mode": approval_mode}
         payload["id"] = assistant_message_id
         payload["user_message"] = user_message
         payload.update(model_request_options(model_record))
@@ -1057,21 +1064,54 @@ def authorized(func: Any) -> Any:
     return wrapper
 
 
-_telegram_chat_locks: dict[int, asyncio.Lock] = {}
-_telegram_chat_locks_lock = threading.Lock()
+class TelegramChatUpdateProcessor(BaseUpdateProcessor):
+    """Queue each chat's updates before consuming a global execution slot."""
+
+    def __init__(self, max_concurrent_updates: int) -> None:
+        super().__init__(max_concurrent_updates)
+        self._chat_locks: dict[int, asyncio.Lock] = {}
+        self._execution_slots = asyncio.Semaphore(max_concurrent_updates)
+
+    # Queue by chat before acquiring an execution slot; the base implementation
+    # takes its global semaphore before calling do_process_update.
+    async def process_update(  # type: ignore[override]
+        self, update: object, coroutine: Awaitable[Any]
+    ) -> None:
+        effective_chat = getattr(update, "effective_chat", None)
+        chat_id = getattr(effective_chat, "id", None)
+        if chat_id is not None:
+            lock = self._chat_locks.get(chat_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._chat_locks[chat_id] = lock
+            async with lock:
+                async with self._execution_slots:
+                    await coroutine
+            return
+        async with self._execution_slots:
+            await coroutine
+
+    async def do_process_update(
+        self, update: object, coroutine: Awaitable[Any]
+    ) -> None:
+        await coroutine
+
+    async def initialize(self) -> None:
+        return None
+
+    async def shutdown(self) -> None:
+        return None
 
 
-def serialize_chat_update(func: Any) -> Any:
-    """Serialize turns in one Telegram chat while allowing other chats concurrently."""
-    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Any:
-        chat_id = update.effective_chat.id if update.effective_chat else None
-        if chat_id is None:
-            return await func(update, context)
-        with _telegram_chat_locks_lock:
-            lock = _telegram_chat_locks.setdefault(chat_id, asyncio.Lock())
-        async with lock:
-            return await func(update, context)
-    return wrapper
+_openwebui_chat_locks: dict[str, asyncio.Lock] = {}
+
+
+def _openwebui_chat_lock(chat_id: str) -> asyncio.Lock:
+    lock = _openwebui_chat_locks.get(chat_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _openwebui_chat_locks[chat_id] = lock
+    return lock
 
 
 # ---------------------------------------------------------------------------
@@ -1228,6 +1268,15 @@ async def _stream_reply_to_telegram(
     caller can record it as the user's "last outbound" for continuity.
     """
     placeholder = await update.message.reply_text("…")
+
+    def remember(message: Any) -> None:
+        telegram_chat = update.effective_chat
+        if telegram_chat is not None:
+            sessions.remember_outbound(
+                telegram_chat.id, message.message_id, chat_id
+            )
+
+    remember(placeholder)
     accumulated = ""
     last_edit = 0.0
 
@@ -1273,15 +1322,18 @@ async def _stream_reply_to_telegram(
                 "Could not replace Telegram response placeholder (%s)",
                 type(e).__name__,
             )
-            await update.message.reply_text(chunks[0])
+            replacement = await update.message.reply_text(chunks[0])
+            remember(replacement)
 
     for extra in chunks[1:]:
-        await update.message.reply_text(extra)
+        continuation = await update.message.reply_text(extra)
+        remember(continuation)
 
     chat_url = f"{OPENWEBUI_BASE_URL}/c/{chat_id}"
     backlink_msg = await update.message.reply_text(
         f"🔗 {chat_url}", disable_web_page_preview=True,
     )
+    remember(backlink_msg)
     return backlink_msg.message_id
 
 
@@ -1300,22 +1352,14 @@ def telegram_error_message(error: Exception, operation: str) -> str:
     return f"❌ {operation.capitalize()} failed ({type(error).__name__}). Check bridge logs."
 
 
-@serialize_chat_update
-@authorized
-async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
-    text = update.message.text or ""
-    if not text:
-        return
-
-    target_chat_id = _resolve_target_chat_id(update, user.id)
-
-    await context.bot.send_chat_action(
-        chat_id=update.effective_chat.id, action=ChatAction.TYPING
-    )
-
-    try:
-        model = current_model()
+async def _process_text_turn(
+    update: Update,
+    user: Any,
+    text: str,
+    target_chat_id: Optional[str],
+    model: ResolvedModel,
+) -> tuple[str, Optional[int]]:
+    async def execute_turn() -> tuple[str, Optional[int]]:
         if target_chat_id:
             chat_id = target_chat_id
             sessions.update(user.id, chat_id=chat_id)
@@ -1334,25 +1378,46 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 "models": [model.name],
                 "timestamp": int(time.time()),
             }
-            stream = await owui.complete(
-                chat_id, model.name, text,
-                assistant_message_id=assistant_message_id,
-                user_message=user_message,
-                stream=True,
-            )
         else:
             chat_id, assistant_message_id, user_message = await owui.new_chat(
                 model.name, text
             )
             sessions.update(user.id, chat_id=chat_id)
-            stream = await owui.complete(
-                chat_id, model.name, text,
-                assistant_message_id=assistant_message_id,
-                user_message=user_message,
-                stream=True,
-            )
+
+        stream = await owui.complete(
+            chat_id, model.name, text,
+            assistant_message_id=assistant_message_id,
+            user_message=user_message,
+            stream=True,
+        )
         last_tg_msg_id = await _stream_reply_to_telegram(
             update, chat_id, assistant_message_id, stream
+        )
+        return chat_id, last_tg_msg_id
+
+    if target_chat_id:
+        async with _openwebui_chat_lock(target_chat_id):
+            return await execute_turn()
+    return await execute_turn()
+
+
+@authorized
+async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    text = update.message.text or ""
+    if not text:
+        return
+
+    target_chat_id = _resolve_target_chat_id(update, user.id)
+
+    await context.bot.send_chat_action(
+        chat_id=update.effective_chat.id, action=ChatAction.TYPING
+    )
+
+    try:
+        model = current_model()
+        chat_id, last_tg_msg_id = await _process_text_turn(
+            update, user, text, target_chat_id, model
         )
     except httpx.HTTPStatusError as e:
         log.error("Open WebUI request failed with HTTP %s", e.response.status_code)
@@ -1374,7 +1439,6 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
 
 
-@serialize_chat_update
 @authorized
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Download the largest photo, upload to OWUI, attach to a new chat."""
@@ -1526,7 +1590,7 @@ def main() -> None:
     app = (
         Application.builder()
         .token(TELEGRAM_BOT_TOKEN)
-        .concurrent_updates(4)
+        .concurrent_updates(TelegramChatUpdateProcessor(4))
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .build()

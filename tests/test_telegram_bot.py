@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 import sys
@@ -5,22 +6,54 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-os.environ["TELEGRAM_BOT_TOKEN"] = "test-telegram-token"
-os.environ["OPENWEBUI_API_KEY"] = "test-openwebui-key"
-os.environ["OPENWEBUI_BASE_URL"] = "http://open-webui.test"
-os.environ["DEFAULT_MODEL"] = ""
-os.environ["SESSIONS_FILE"] = str(
-    Path(tempfile.gettempdir()) / f"telegram-bridge-test-{uuid.uuid4().hex}.json"
-)
-sys.path.insert(0, str(PROJECT_ROOT))
 
-import telegram_bot as bridge
+
+def load_bridge_for_tests():
+    module_name = f"_telegram_bot_tests_{uuid.uuid4().hex}"
+    test_environment = {
+        "TELEGRAM_BOT_TOKEN": "test-telegram-token",
+        "OPENWEBUI_API_KEY": "test-openwebui-key",
+        "OPENWEBUI_BASE_URL": "http://open-webui.test",
+        "DEFAULT_MODEL": "",
+        "ALLOWED_USER_IDS": "12345",
+        "SESSIONS_FILE": str(
+            Path(tempfile.gettempdir())
+            / f"telegram-bridge-test-{uuid.uuid4().hex}.json"
+        ),
+    }
+    spec = importlib.util.spec_from_file_location(
+        module_name, PROJECT_ROOT / "telegram_bot.py"
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Could not load telegram_bot.py for tests.")
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(os.environ, test_environment):
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.modules.pop(module_name, None)
+    return module
+
+
+bridge = load_bridge_for_tests()
+
+
+class TestModuleIsolationTests(unittest.TestCase):
+    def test_loading_bridge_preserves_process_environment_and_import_path(self):
+        original_path = tuple(sys.path)
+        with patch.dict(os.environ, {"TELEGRAM_BRIDGE_TEST_SENTINEL": "preserved"}):
+            load_bridge_for_tests()
+            self.assertEqual(
+                os.environ.get("TELEGRAM_BRIDGE_TEST_SENTINEL"), "preserved"
+            )
+        self.assertEqual(tuple(sys.path), original_path)
 
 
 class ModelRequestOptionsTests(unittest.TestCase):
@@ -96,9 +129,80 @@ class ChatHistoryTests(unittest.TestCase):
         self.assertEqual(branch[2]["tool_call_id"], "call-1")
 
 
+class RoutingTests(unittest.TestCase):
+    def test_outbound_routes_are_scoped_to_telegram_chat_and_message(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = bridge.SessionStore(str(Path(directory) / "sessions.json"))
+            store.remember_outbound(100, 25, "owui-chat")
+
+            self.assertEqual(store.lookup_outbound(100, 25), "owui-chat")
+            self.assertIsNone(store.lookup_outbound(200, 25))
+
+    def test_legacy_outbound_routes_without_recipient_are_ignored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sessions.json"
+            path.write_text(json.dumps({"outbound": {"25": "legacy-chat"}}))
+            store = bridge.SessionStore(str(path))
+
+            self.assertIsNone(store.lookup_outbound(100, 25))
+
+    def test_last_outbound_routes_are_scoped_to_telegram_chat(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = bridge.SessionStore(str(Path(directory) / "sessions.json"))
+            store.remember_last_outbound_for(7, 100, 25, "owui-chat")
+
+            self.assertEqual(
+                store.get_last_outbound_for(7, 100, 60)["owui_chat_id"],
+                "owui-chat",
+            )
+            self.assertIsNone(store.get_last_outbound_for(7, 200, 60))
+
+
+class AuthorizationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_empty_allowlist_denies_access_and_blocks_startup(self):
+        called = False
+
+        async def handler(update, context):
+            nonlocal called
+            called = True
+
+        wrapped = bridge.authorized(handler)
+        update = type(
+            "UpdateStub",
+            (),
+            {"effective_user": type("UserStub", (), {"id": 12345})()},
+        )()
+        with patch.object(bridge, "ALLOWED_USER_IDS", set()):
+            await wrapped(update, object())
+            self.assertFalse(called)
+            with (
+                patch.object(bridge, "DEFAULT_MODEL", "configured-model"),
+                self.assertRaisesRegex(SystemExit, "ALLOWED_USER_IDS is required"),
+            ):
+                bridge.main()
+
+
 class OpenWebUIRequestTests(unittest.IsolatedAsyncioTestCase):
+    async def test_post_init_schedules_retry_after_initial_validation_failure(self):
+        app = Mock()
+        with patch.object(
+            bridge,
+            "resolve_model",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("temporary outage"),
+        ):
+            await bridge.post_init(app)
+
+        app.create_task.assert_called_once()
+        app.create_task.call_args.args[0].close()
+
     async def test_environment_model_is_used_when_configured(self):
         with (
+            patch.object(
+                bridge.owui,
+                "ensure_supported_version",
+                new_callable=AsyncMock,
+            ),
             patch.object(
                 bridge.owui,
                 "list_models",
@@ -111,6 +215,24 @@ class OpenWebUIRequestTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(model.name, "configured-model")
         self.assertEqual(model.source, "env DEFAULT_MODEL")
+
+    async def test_rejects_openwebui_older_than_saved_chat_api_minimum(self):
+        def handler(request):
+            if request.url.path == "/api/version":
+                return httpx.Response(200, json={"version": "0.4.0"})
+            return httpx.Response(404)
+
+        client = bridge.OpenWebUI("http://open-webui.test", "test-key")
+        await client.aclose()
+        client._client = httpx.AsyncClient(
+            base_url="http://open-webui.test",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            with self.assertRaisesRegex(RuntimeError, "0.13.5 or newer is required"):
+                await client.ensure_supported_version()
+        finally:
+            await client.aclose()
 
     async def test_default_model_is_required(self):
         with (
@@ -224,11 +346,22 @@ class OpenWebUIRequestTests(unittest.IsolatedAsyncioTestCase):
         def handler(request):
             if request.method == "POST" and request.url.path == "/api/chat/completions":
                 submitted_payload.update(json.loads(request.content))
-                return httpx.Response(200, json={"status": True, "chat_id": "chat-1"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": True,
+                        "chat_id": "chat-1",
+                        "task_ids": ["completion-task"],
+                    },
+                )
 
             if request.url.path == "/api/tasks/chat/chat-1":
                 state["task"] += 1
-                task_ids = ["task-1"] if state["task"] == 1 else []
+                task_ids = (
+                    ["completion-task", "unrelated-task"]
+                    if state["task"] == 1
+                    else ["unrelated-task"]
+                )
                 return httpx.Response(200, json={"task_ids": task_ids})
 
             if request.url.path == "/api/v1/chats/chat-1":
@@ -237,7 +370,7 @@ class OpenWebUIRequestTests(unittest.IsolatedAsyncioTestCase):
                     "id": "assistant-1",
                     "role": "assistant",
                     "content": "Hel" if state["chat"] == 1 else "Hello",
-                    "done": state["chat"] == 2,
+                    "done": True,
                 }
                 return httpx.Response(
                     200,
@@ -253,7 +386,9 @@ class OpenWebUIRequestTests(unittest.IsolatedAsyncioTestCase):
             transport=httpx.MockTransport(handler),
         )
         previous_interval = bridge.CHAT_TASK_POLL_INTERVAL
+        previous_timeout = bridge.CHAT_TASK_TIMEOUT
         bridge.CHAT_TASK_POLL_INTERVAL = 0
+        bridge.CHAT_TASK_TIMEOUT = 0.2
         payload = {
             "model": "configured-model",
             "messages": [{"role": "user", "content": "hi"}],
@@ -274,13 +409,107 @@ class OpenWebUIRequestTests(unittest.IsolatedAsyncioTestCase):
             ]
         finally:
             bridge.CHAT_TASK_POLL_INTERVAL = previous_interval
+            bridge.CHAT_TASK_TIMEOUT = previous_timeout
             await client.aclose()
 
-        self.assertEqual("".join(chunks), "Hello")
+        self.assertEqual(chunks, ["Hel", "Hello"])
         self.assertTrue(submitted_payload["stream"])
         self.assertEqual(submitted_payload["id"], "assistant-1")
         self.assertEqual(submitted_payload["tool_ids"], ["weather"])
         self.assertEqual(state, {"task": 2, "chat": 2})
+
+    async def test_renderer_replaces_preview_with_final_snapshot(self):
+        class FakeTelegramMessage:
+            def __init__(self):
+                self.edits = []
+                self.replies = []
+                self.message_id = len(messages) + 1
+
+            async def edit_text(self, text, **kwargs):
+                self.edits.append(text)
+
+            async def reply_text(self, text, **kwargs):
+                self.replies.append(text)
+                message = FakeTelegramMessage()
+                messages.append(message)
+                return message
+
+        class FakeStream:
+            def __init__(self, values):
+                self.values = iter(values)
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    return next(self.values)
+                except StopIteration:
+                    raise StopAsyncIteration
+
+        messages = []
+        incoming = FakeTelegramMessage()
+        messages.append(incoming)
+        update = type("UpdateStub", (), {"message": incoming})()
+        final_snapshot = "R" * 3600
+        previous_throttle = bridge.STREAM_THROTTLE
+        bridge.STREAM_THROTTLE = 0
+        try:
+            await bridge._stream_reply_to_telegram(
+                update,
+                "chat-1",
+                "assistant-1",
+                FakeStream(["draft", final_snapshot]),
+            )
+        finally:
+            bridge.STREAM_THROTTLE = previous_throttle
+
+        expected_chunks = bridge.chunk_message(final_snapshot)
+        placeholder = messages[1]
+        self.assertEqual(placeholder.edits[-1], expected_chunks[0])
+        self.assertNotIn("draft", placeholder.edits[-1])
+        self.assertIn(expected_chunks[1], incoming.replies)
+
+    async def test_model_resolution_retries_until_configured_model_is_available(self):
+        previous_model = bridge._current_model
+        bridge._current_model = None
+        resolved = bridge.ResolvedModel("configured-model", "env DEFAULT_MODEL")
+        with (
+            patch.object(
+                bridge,
+                "MODEL_RETRY_INITIAL_DELAY",
+                5,
+            ),
+            patch.object(
+                bridge,
+                "MODEL_RETRY_MAX_DELAY",
+                60,
+            ),
+            patch.object(
+                bridge.asyncio,
+                "sleep",
+                new_callable=AsyncMock,
+            ) as sleep,
+            patch.object(
+                bridge,
+                "resolve_model",
+                new_callable=AsyncMock,
+                side_effect=[RuntimeError("temporary outage"), resolved],
+            ) as resolve_model,
+        ):
+            try:
+                await bridge._retry_model_resolution()
+                self.assertIs(bridge.current_model(), resolved)
+                self.assertEqual(resolve_model.await_count, 2)
+                self.assertEqual(
+                    [call.args[0] for call in sleep.await_args_list],
+                    [5, 10],
+                )
+                self.assertTrue(
+                    all(not call.args for call in resolve_model.await_args_list)
+                )
+            finally:
+                bridge._current_model = previous_model
 
     async def test_api_error_message_does_not_include_response_body(self):
         request = httpx.Request("GET", "http://open-webui.test/api/chat/completions")

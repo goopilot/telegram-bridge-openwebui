@@ -30,7 +30,7 @@ services:
       # Real OWUI reachability probe — not just env-var presence
       test:
         - CMD-SHELL
-        - "python -c \"import os, httpx, sys; r = httpx.get(os.environ['OPENWEBUI_BASE_URL'] + '/api/models', headers={'Authorization': 'Bearer ' + os.environ['OPENWEBUI_API_KEY']}, timeout=5); sys.exit(0 if r.status_code == 200 else 1)\""
+        - "python -c \"import os, httpx, sys; headers={'Authorization': 'Bearer ' + os.environ['OPENWEBUI_API_KEY']}; owui=httpx.get(os.environ['OPENWEBUI_BASE_URL'] + '/api/models', headers=headers, timeout=5); bridge=httpx.get('http://127.0.0.1:8088/health', timeout=5); sys.exit(0 if owui.status_code == 200 and bridge.status_code == 200 else 1)\""
       interval: 30s
       timeout: 10s
       retries: 5

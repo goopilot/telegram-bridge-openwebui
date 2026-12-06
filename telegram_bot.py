@@ -33,6 +33,7 @@ import base64
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -66,6 +67,9 @@ ALLOWED_USER_IDS: set[int] = {
 REQUEST_TIMEOUT: float = float(os.environ.get("REQUEST_TIMEOUT", "120"))
 CHAT_TASK_TIMEOUT: float = 600.0
 CHAT_TASK_POLL_INTERVAL: float = 1.0
+MINIMUM_OPENWEBUI_VERSION = (0, 13, 5)
+MODEL_RETRY_INITIAL_DELAY: float = 5.0
+MODEL_RETRY_MAX_DELAY: float = 60.0
 SESSIONS_FILE: str = os.environ.get("SESSIONS_FILE", "/app/data/sessions.json")
 WEBHOOK_URL: str = os.environ.get("WEBHOOK_URL", "").rstrip("/")
 WEBHOOK_PORT: int = int(os.environ.get("WEBHOOK_PORT", "8089"))
@@ -229,6 +233,7 @@ class OpenWebUI:
             },
             timeout=REQUEST_TIMEOUT,
         )
+        self._validated_openwebui_version: Optional[str] = None
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -267,6 +272,34 @@ class OpenWebUI:
             return r.status_code == 200
         except Exception:
             return False
+
+    async def ensure_supported_version(self) -> str:
+        """Require the saved-chat task API available in Open WebUI 0.13.5+."""
+        if self._validated_openwebui_version:
+            return self._validated_openwebui_version
+
+        response = await self._get_with_retry(
+            "/api/version", timeout=httpx.Timeout(15.0, connect=5.0)
+        )
+        data = response.json()
+        version = data.get("version") if isinstance(data, dict) else None
+        match = re.fullmatch(
+            r"v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?",
+            version if isinstance(version, str) else "",
+        )
+        if not match:
+            raise RuntimeError("Open WebUI returned an unrecognized version.")
+
+        version_parts = tuple(int(part) for part in match.groups())
+        if version_parts < MINIMUM_OPENWEBUI_VERSION:
+            minimum = ".".join(str(part) for part in MINIMUM_OPENWEBUI_VERSION)
+            raise RuntimeError(
+                f"Open WebUI {minimum} or newer is required for saved-chat tool execution; "
+                f"found {version}."
+            )
+
+        self._validated_openwebui_version = version
+        return version
 
     async def list_models(self) -> list[dict[str, Any]]:
         """Return available models (handles both flat and wrapped response shapes)."""
@@ -458,6 +491,13 @@ class OpenWebUI:
             raise RuntimeError("Open WebUI did not accept the saved-chat completion.")
         if result.get("chat_id") and result["chat_id"] != chat_id:
             raise RuntimeError("Open WebUI returned a different chat for the completion.")
+        completion_task_ids = result.get("task_ids", [])
+        if (
+            not isinstance(completion_task_ids, list)
+            or any(not isinstance(task_id, str) or not task_id for task_id in completion_task_ids)
+        ):
+            raise RuntimeError("Open WebUI returned invalid completion task IDs.")
+        completion_task_ids = set(completion_task_ids)
 
         deadline = time.monotonic() + CHAT_TASK_TIMEOUT
         last_text = ""
@@ -469,8 +509,13 @@ class OpenWebUI:
                 f"/api/tasks/chat/{chat_id}", timeout=request_timeout
             )
             task_state = task_response.json()
-            task_ids = task_state.get("task_ids", []) if isinstance(task_state, dict) else None
-            if not isinstance(task_ids, list):
+            active_task_ids = (
+                task_state.get("task_ids", []) if isinstance(task_state, dict) else None
+            )
+            if (
+                not isinstance(active_task_ids, list)
+                or any(not isinstance(task_id, str) for task_id in active_task_ids)
+            ):
                 raise RuntimeError("Open WebUI returned an invalid chat-task status.")
 
             chat = await self.get_chat(chat_id, timeout=request_timeout)
@@ -490,16 +535,14 @@ class OpenWebUI:
                 )
 
             text = assistant.get("content")
-            if isinstance(text, str) and text.startswith(last_text):
-                delta = text[len(last_text):]
-                if delta:
-                    yield delta
-                last_text = text
-            elif isinstance(text, str) and text and not last_text:
+            if isinstance(text, str) and text != last_text:
                 yield text
                 last_text = text
 
-            if not task_ids and assistant.get("done") is True:
+            if (
+                assistant.get("done") is True
+                and not completion_task_ids.intersection(active_task_ids)
+            ):
                 if not last_text.strip():
                     raise RuntimeError(
                         "Open WebUI finished without a readable assistant response."
@@ -604,6 +647,7 @@ async def resolve_model(specific: Optional[str] = None) -> ResolvedModel:
     if not model_id:
         raise RuntimeError("DEFAULT_MODEL is required.")
 
+    await owui.ensure_supported_version()
     models = await owui.list_models()
     valid_ids = {model.get("id") for model in models}
     if model_id not in valid_ids:
@@ -640,7 +684,7 @@ class SessionStore:
 
     Stores two kinds of state:
     - Per-user session: telegram_user_id -> { chat_id, system_prompt }
-    - Outbound message map: telegram_message_id -> owui_chat_id
+    - Outbound message map: telegram_chat_id + telegram_message_id -> owui_chat_id
       (used to route Telegram replies back to the originating OWUI chat)
     """
 
@@ -727,37 +771,63 @@ class SessionStore:
             )
 
     # ---- outbound message map --------------------------------------------
-    def remember_outbound(self, telegram_message_id: int, owui_chat_id: str) -> None:
-        """Record that a Telegram message id was sent on behalf of an OWUI chat."""
+    def remember_outbound(
+        self, telegram_chat_id: int | str, telegram_message_id: int, owui_chat_id: str
+    ) -> None:
+        """Record which Open WebUI chat produced a Telegram message."""
         with self._lock:
-            self._data["outbound"][str(telegram_message_id)] = owui_chat_id
+            self._data["outbound"][f"{telegram_chat_id}:{telegram_message_id}"] = {
+                "telegram_chat_id": str(telegram_chat_id),
+                "owui_chat_id": owui_chat_id,
+            }
             self._save()
 
-    def lookup_outbound(self, telegram_message_id: int) -> Optional[str]:
-        """Return the OWUI chat id that produced this Telegram message, if any."""
+    def lookup_outbound(
+        self, telegram_chat_id: int | str, telegram_message_id: int
+    ) -> Optional[str]:
+        """Return a mapped OWUI chat only for the same Telegram recipient."""
         with self._lock:
-            return self._data["outbound"].get(str(telegram_message_id))
+            entry = self._data["outbound"].get(
+                f"{telegram_chat_id}:{telegram_message_id}"
+            )
+            if (
+                not isinstance(entry, dict)
+                or entry.get("telegram_chat_id") != str(telegram_chat_id)
+            ):
+                return None
+            chat_id = entry.get("owui_chat_id")
+            return chat_id if isinstance(chat_id, str) else None
 
     def remember_last_outbound_for(
-        self, user_id: int, telegram_message_id: int, owui_chat_id: str
+        self,
+        user_id: int,
+        telegram_chat_id: int | str,
+        telegram_message_id: int,
+        owui_chat_id: str,
     ) -> None:
-        """Stamp the user's last-outbound pointer (with current time)."""
+        """Stamp the user's last outbound for one Telegram chat."""
         with self._lock:
             self._data.setdefault("last_outbound", {})
-            self._data["last_outbound"][str(user_id)] = {
+            self._data["last_outbound"][f"{user_id}:{telegram_chat_id}"] = {
                 "ts": time.time(),
+                "telegram_chat_id": str(telegram_chat_id),
                 "telegram_message_id": telegram_message_id,
                 "owui_chat_id": owui_chat_id,
             }
             self._save()
 
     def get_last_outbound_for(
-        self, user_id: int, ttl_seconds: int
+        self, user_id: int, telegram_chat_id: int | str, ttl_seconds: int
     ) -> Optional[dict]:
-        """Return the user's most recent outbound message if within TTL, else None."""
+        """Return the user's last outbound in this chat, ignoring legacy routes."""
         with self._lock:
-            entry = self._data.get("last_outbound", {}).get(str(user_id))
-            if not entry:
+            entry = self._data.get("last_outbound", {}).get(
+                f"{user_id}:{telegram_chat_id}"
+            )
+            if (
+                not isinstance(entry, dict)
+                or entry.get("telegram_chat_id") != str(telegram_chat_id)
+            ):
                 return None
             age = time.time() - float(entry.get("ts", 0))
             if age > ttl_seconds:
@@ -767,7 +837,10 @@ class SessionStore:
     def clear_last_outbound_for(self, user_id: int) -> None:
         """Used by /newchat to force the next message to start a fresh chat."""
         with self._lock:
-            self._data.get("last_outbound", {}).pop(str(user_id), None)
+            last_outbound = self._data.get("last_outbound", {})
+            for key in list(last_outbound):
+                if key == str(user_id) or key.startswith(f"{user_id}:"):
+                    last_outbound.pop(key, None)
             self._save()
 
 
@@ -900,7 +973,9 @@ class _BaseHandler(BaseHTTPRequestHandler):
 
         telegram_message_id = resp.json()["result"]["message_id"]
         # Remember the mapping so a Telegram reply routes back to the OWUI chat
-        sessions.remember_outbound(telegram_message_id, chat_id)
+        sessions.remember_outbound(
+            telegram_chat_id, telegram_message_id, chat_id
+        )
         log.info(
             "Outbound: telegram_msg_id=%s -> owui_chat_id=%s (%d chars)",
             telegram_message_id, chat_id, len(text),
@@ -943,8 +1018,8 @@ def start_http_server() -> None:
 def authorized(func: Any) -> Any:
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Any:
         user = update.effective_user
-        if ALLOWED_USER_IDS and user.id not in ALLOWED_USER_IDS:
-            log.warning("Rejected unauthorized user id=%s username=%s", user.id, user.username)
+        if not ALLOWED_USER_IDS or user is None or user.id not in ALLOWED_USER_IDS:
+            log.warning("Rejected Telegram update because the user is not allowlisted.")
             return
         return await func(update, context)
     return wrapper
@@ -1057,11 +1132,12 @@ def _resolve_target_chat_id(update: Update, user_id: int) -> Optional[str]:
     4. Otherwise None → on_message will create a new chat.
     """
     msg = update.message
+    telegram_chat_id = update.effective_chat.id if update.effective_chat else None
 
     # ---- (1) + (2): explicit Telegram reply ---------------------------
-    if msg and msg.reply_to_message:
+    if msg and msg.reply_to_message and telegram_chat_id is not None:
         reply_id = msg.reply_to_message.message_id
-        mapped = sessions.lookup_outbound(reply_id)
+        mapped = sessions.lookup_outbound(telegram_chat_id, reply_id)
         if mapped:
             log.info(
                 "Routing reply via outbound map: tg_msg=%s -> owui_chat=%s",
@@ -1075,7 +1151,11 @@ def _resolve_target_chat_id(update: Update, user_id: int) -> Optional[str]:
             return session.chat_id
 
     # ---- (3): plain message, fall back to last outbound within TTL ----
-    last = sessions.get_last_outbound_for(user_id, LAST_OUTBOUND_TTL_SECONDS)
+    if telegram_chat_id is None:
+        return None
+    last = sessions.get_last_outbound_for(
+        user_id, telegram_chat_id, LAST_OUTBOUND_TTL_SECONDS
+    )
     if last:
         log.info(
             "Routing plain message via last_outbound (tg_msg=%s, age=%ds): owui_chat=%s",
@@ -1104,7 +1184,7 @@ async def _stream_reply_to_telegram(
     last_edit = 0.0
 
     async for chunk in stream:
-        accumulated += chunk
+        accumulated = chunk
         now = time.monotonic()
         if now - last_edit >= STREAM_THROTTLE:
             preview = accumulated if len(accumulated) <= 4000 else accumulated[-4000:]
@@ -1241,7 +1321,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     # message within LAST_OUTBOUND_TTL_SECONDS continues this chat.
     if last_tg_msg_id:
         sessions.remember_last_outbound_for(
-            user.id, last_tg_msg_id, chat_id,
+            user.id, update.effective_chat.id, last_tg_msg_id, chat_id,
         )
 
 
@@ -1282,7 +1362,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         if last_tg_msg_id:
             sessions.remember_last_outbound_for(
-                user.id, last_tg_msg_id, chat_id,
+                user.id, update.effective_chat.id, last_tg_msg_id, chat_id,
             )
     except Exception as e:
         log.error("Photo handling failed (%s)", type(e).__name__)
@@ -1308,12 +1388,35 @@ async def post_init(app: Application) -> None:
         log.info("✓ Model resolved: %s", resolved)
     except Exception as e:
         log.error("Model resolution failed (%s)", type(e).__name__)
-        log.error("Set DEFAULT_MODEL to an available model ID.")
-        # Don't re-raise: that kills the container. Instead, leave the model
-        # unresolved so /health reports 503 and the operator gets a clear signal.
-        # Any incoming message will hit current_model() and raise a clear error
-        # instead of silently using a wrong model.
-        log.error("Bot will start but cannot serve messages until a model is resolvable.")
+        log.error("The bot will remain unhealthy and retry DEFAULT_MODEL validation.")
+        app.create_task(_retry_model_resolution())
+
+
+async def _retry_model_resolution() -> None:
+    global _current_model
+    delay = MODEL_RETRY_INITIAL_DELAY
+    while True:
+        await asyncio.sleep(delay)
+        with _current_model_lock:
+            if _current_model is not None:
+                return
+
+        try:
+            resolved = await resolve_model()
+        except Exception as e:
+            log.warning(
+                "Configured model validation retry failed (%s); retrying in %s seconds.",
+                type(e).__name__,
+                int(delay),
+            )
+            delay = min(delay * 2, MODEL_RETRY_MAX_DELAY)
+            continue
+
+        with _current_model_lock:
+            if _current_model is None:
+                _current_model = resolved
+        log.info("✓ Model resolved after retry: %s", current_model())
+        return
 
 
 def main() -> None:
@@ -1323,6 +1426,10 @@ def main() -> None:
         raise SystemExit("OPENWEBUI_API_KEY is required")
     if not DEFAULT_MODEL:
         raise SystemExit("DEFAULT_MODEL is required")
+    if not ALLOWED_USER_IDS:
+        raise SystemExit(
+            "ALLOWED_USER_IDS is required because the configured Open WebUI model can execute tools"
+        )
 
     log.info("Starting Telegram → Open WebUI bridge (v1.2.4)")
     log.info("Open WebUI:    %s", OPENWEBUI_BASE_URL)
@@ -1330,7 +1437,7 @@ def main() -> None:
     
     log.info(
         "Allowed users: %s",
-        sorted(ALLOWED_USER_IDS) or "(all — set ALLOWED_USER_IDS!)",
+        sorted(ALLOWED_USER_IDS),
     )
 
     start_http_server()

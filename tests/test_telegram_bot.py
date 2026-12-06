@@ -181,6 +181,30 @@ class UpdateConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             {"effective_chat": type("ChatStub", (), {"id": chat_id})()},
         )()
 
+    def test_unmapped_explicit_reply_does_not_use_recency_fallback(self):
+        update = type(
+            "UpdateStub",
+            (),
+            {
+                "effective_chat": type("ChatStub", (), {"id": 100})(),
+                "message": type(
+                    "MessageStub",
+                    (),
+                    {
+                        "reply_to_message": type(
+                            "ReplyStub", (), {"message_id": 25}
+                        )()
+                    },
+                )(),
+            },
+        )()
+        with (
+            patch.object(bridge.sessions, "lookup_outbound", return_value=None),
+            patch.object(bridge.sessions, "get_last_outbound_for") as last_outbound,
+        ):
+            self.assertIsNone(bridge._resolve_target_chat_id(update, 7))
+        last_outbound.assert_not_called()
+
     async def test_same_chat_waiters_do_not_consume_global_slots(self):
         processor = bridge.TelegramChatUpdateProcessor(2)
         first_started = asyncio.Event()
@@ -217,6 +241,69 @@ class UpdateConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(first, same_chat, other_chat)
 
         self.assertTrue(same_chat_started.is_set())
+
+    async def test_same_openwebui_chat_waiters_do_not_consume_global_slots(self):
+        bridge._openwebui_chat_locks.clear()
+        processor = bridge.TelegramChatUpdateProcessor(2)
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        unrelated_started = asyncio.Event()
+        first_user = type("UserStub", (), {"id": 11})()
+        second_user = type("UserStub", (), {"id": 22})()
+        unrelated_user = type("UserStub", (), {"id": 33})()
+
+        def update(chat_id, user):
+            return type(
+                "UpdateStub",
+                (),
+                {
+                    "effective_chat": type("ChatStub", (), {"id": chat_id})(),
+                    "effective_user": user,
+                    "message": type(
+                        "MessageStub", (), {"reply_to_message": None}
+                    )(),
+                },
+            )()
+
+        async def first_turn():
+            first_started.set()
+            await release_first.wait()
+
+        async def unrelated_turn():
+            unrelated_started.set()
+
+        async def same_chat_turn():
+            return None
+
+        def last_outbound(user_id, telegram_chat_id, ttl):
+            if user_id in (11, 22):
+                return {"owui_chat_id": "shared-chat"}
+            return None
+
+        with patch.object(
+            bridge.sessions, "get_last_outbound_for", side_effect=last_outbound
+        ):
+            first = asyncio.create_task(
+                processor.process_update(update(101, first_user), first_turn())
+            )
+            await asyncio.wait_for(first_started.wait(), timeout=1)
+            same_openwebui = asyncio.create_task(
+                processor.process_update(
+                    update(202, second_user),
+                    same_chat_turn(),
+                )
+            )
+            await asyncio.sleep(0)
+            unrelated = asyncio.create_task(
+                processor.process_update(
+                    update(303, unrelated_user), unrelated_turn()
+                )
+            )
+            try:
+                await asyncio.wait_for(unrelated_started.wait(), timeout=1)
+            finally:
+                release_first.set()
+                await asyncio.gather(first, same_openwebui, unrelated)
 
     async def test_newchat_waits_for_in_flight_turn_in_same_telegram_chat(self):
         processor = bridge.TelegramChatUpdateProcessor(2)
@@ -521,6 +608,155 @@ class OpenWebUIRequestTests(unittest.IsolatedAsyncioTestCase):
             [message["role"] for message in captured_payload["messages"]],
             ["user", "assistant", "tool", "user"],
         )
+
+    async def test_completion_inherits_account_approval_when_chat_has_no_override(self):
+        client = bridge.OpenWebUI("http://open-webui.test", "test-key")
+        history = {"params": {}, "history": {"messages": {}}}
+        captured_payload = {}
+
+        def capture_payload(payload, chat_id, assistant_message_id):
+            captured_payload.update(payload)
+            return payload
+
+        try:
+            with (
+                patch.object(
+                    client,
+                    "get_model_record",
+                    new_callable=AsyncMock,
+                    return_value=None,
+                ),
+                patch.object(
+                    client,
+                    "get_chat",
+                    new_callable=AsyncMock,
+                    return_value=history,
+                ),
+                patch.object(
+                    client,
+                    "get_account_tool_approval_mode",
+                    new_callable=AsyncMock,
+                    return_value="full",
+                ),
+                patch.object(
+                    client,
+                    "_stream_saved_completion",
+                    new=capture_payload,
+                ),
+            ):
+                await client.complete(
+                    "chat-1",
+                    "configured-model",
+                    "Run",
+                    assistant_message_id="assistant-2",
+                    user_message={"id": "user-2", "parentId": None},
+                    stream=True,
+                )
+        finally:
+            await client.aclose()
+
+        self.assertEqual(
+            captured_payload["params"],
+            {"tool_approval_mode": "full"},
+        )
+
+    async def test_completion_explicit_saved_null_machine_overrides_model_default(self):
+        client = bridge.OpenWebUI("http://open-webui.test", "test-key")
+        history = {
+            "machine_id": None,
+            "params": {"tool_approval_mode": "ask"},
+            "history": {"messages": {}},
+        }
+        captured_payload = {}
+
+        def capture_payload(payload, chat_id, assistant_message_id):
+            captured_payload.update(payload)
+            return payload
+
+        try:
+            with (
+                patch.object(
+                    client,
+                    "get_model_record",
+                    new_callable=AsyncMock,
+                    return_value={"meta": {"machineId": "model-machine"}},
+                ),
+                patch.object(
+                    client,
+                    "get_chat",
+                    new_callable=AsyncMock,
+                    return_value=history,
+                ),
+                patch.object(
+                    client,
+                    "_stream_saved_completion",
+                    new=capture_payload,
+                ),
+            ):
+                await client.complete(
+                    "chat-1",
+                    "configured-model",
+                    "Run",
+                    assistant_message_id="assistant-2",
+                    user_message={"id": "user-2", "parentId": None},
+                    stream=True,
+                )
+        finally:
+            await client.aclose()
+
+        self.assertNotIn("machine_id", captured_payload)
+
+    async def test_completion_prefers_saved_chat_machine_over_model_default(self):
+        client = bridge.OpenWebUI("http://open-webui.test", "test-key")
+        history = {
+            "machine_id": "chat-machine",
+            "params": {},
+            "history": {"messages": {}},
+        }
+        captured_payload = {}
+
+        def capture_payload(payload, chat_id, assistant_message_id):
+            captured_payload.update(payload)
+            return payload
+
+        try:
+            with (
+                patch.object(
+                    client,
+                    "get_model_record",
+                    new_callable=AsyncMock,
+                    return_value={"meta": {"machineId": "model-machine"}},
+                ),
+                patch.object(
+                    client,
+                    "get_chat",
+                    new_callable=AsyncMock,
+                    return_value=history,
+                ),
+                patch.object(
+                    client,
+                    "get_account_tool_approval_mode",
+                    new_callable=AsyncMock,
+                    return_value="ask",
+                ),
+                patch.object(
+                    client,
+                    "_stream_saved_completion",
+                    new=capture_payload,
+                ),
+            ):
+                await client.complete(
+                    "chat-1",
+                    "configured-model",
+                    "Run",
+                    assistant_message_id="assistant-2",
+                    user_message={"id": "user-2", "parentId": None},
+                    stream=True,
+                )
+        finally:
+            await client.aclose()
+
+        self.assertEqual(captured_payload["machine_id"], "chat-machine")
 
     async def test_polls_task_and_reads_the_exact_saved_assistant_message(self):
         state = {"task": 0, "chat": 0}

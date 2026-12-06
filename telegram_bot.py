@@ -29,7 +29,6 @@ Features:
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import logging
 import os
@@ -214,6 +213,31 @@ def chat_branch_messages(
         if "content" in api_message or "tool_calls" in api_message or "function_call" in api_message:
             result.append(api_message)
     return result
+
+
+def _pending_tool_approval(message: dict[str, Any]) -> bool:
+    for key in ("pending_approval", "requires_approval", "approval_pending"):
+        if message.get(key) is True:
+            return True
+
+    status = message.get("status")
+    if isinstance(status, str) and status.lower() in {
+        "pending_approval",
+        "awaiting_approval",
+        "approval_required",
+    }:
+        return True
+
+    content = message.get("content")
+    if isinstance(content, str):
+        return bool(
+            re.search(
+                r"\b(pending approval|awaiting approval|approval (is )?required)\b",
+                content,
+                re.IGNORECASE,
+            )
+        )
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -432,7 +456,6 @@ class OpenWebUI:
         file_ids: Optional[list[str]] = None,
         assistant_message_id: Optional[str] = None,
         user_message: Optional[dict[str, Any]] = None,
-        image_data_url: Optional[str] = None,
         stream: bool = False,
     ) -> Any:
         """
@@ -453,13 +476,7 @@ class OpenWebUI:
             history if isinstance(history, dict) else {},
             str(parent_message_id) if parent_message_id else None,
         )
-        user_content: Any = content
-        if image_data_url:
-            user_content = [
-                {"type": "text", "text": content},
-                {"type": "image_url", "image_url": {"url": image_data_url}},
-            ]
-        messages.append({"role": "user", "content": user_content})
+        messages.append({"role": "user", "content": content})
 
         payload: dict[str, Any] = {
             "model": model,
@@ -543,6 +560,12 @@ class OpenWebUI:
                 assistant.get("done") is True
                 and not completion_task_ids.intersection(active_task_ids)
             ):
+                if _pending_tool_approval(assistant):
+                    raise RuntimeError(
+                        "A tool call is awaiting approval. "
+                        f"Open the saved chat to approve or reject it: "
+                        f"{OPENWEBUI_BASE_URL}/c/{chat_id}"
+                    )
                 if not last_text.strip():
                     raise RuntimeError(
                         "Open WebUI finished without a readable assistant response."
@@ -552,8 +575,10 @@ class OpenWebUI:
             await asyncio.sleep(poll_interval)
             poll_interval = min(poll_interval * 1.5, 5.0)
 
-        raise TimeoutError(
-            f"Open WebUI completion exceeded the {int(CHAT_TASK_TIMEOUT)} second limit."
+        raise RuntimeError(
+            "Open WebUI completion outcome is unknown because the saved-chat "
+            f"poll exceeded {int(CHAT_TASK_TIMEOUT)} seconds. "
+            f"Check the saved chat before resending: {OPENWEBUI_BASE_URL}/c/{chat_id}"
         )
 
     async def upload_file(self, file_bytes: bytes, filename: str) -> str:
@@ -712,7 +737,7 @@ class SessionStore:
             return {"sessions": {}, "outbound": {}}
         legacy = {
             k: v for k, v in data.items()
-            if k not in ("sessions", "outbound")
+            if k not in ("sessions", "outbound", "last_outbound")
             and isinstance(v, dict)
             and not v.get("outbound")  # avoid false positives
         }
@@ -971,10 +996,17 @@ class _BaseHandler(BaseHTTPRequestHandler):
             self._write_json(502, {"error": "telegram API request failed"})
             return
 
-        telegram_message_id = resp.json()["result"]["message_id"]
+        result = resp.json()["result"]
+        telegram_message_id = result["message_id"]
+        result_chat = result.get("chat")
+        canonical_chat_id = (
+            str(result_chat["id"])
+            if isinstance(result_chat, dict) and result_chat.get("id") is not None
+            else telegram_chat_id
+        )
         # Remember the mapping so a Telegram reply routes back to the OWUI chat
         sessions.remember_outbound(
-            telegram_chat_id, telegram_message_id, chat_id
+            canonical_chat_id, telegram_message_id, chat_id
         )
         log.info(
             "Outbound: telegram_msg_id=%s -> owui_chat_id=%s (%d chars)",
@@ -1022,6 +1054,23 @@ def authorized(func: Any) -> Any:
             log.warning("Rejected Telegram update because the user is not allowlisted.")
             return
         return await func(update, context)
+    return wrapper
+
+
+_telegram_chat_locks: dict[int, asyncio.Lock] = {}
+_telegram_chat_locks_lock = threading.Lock()
+
+
+def serialize_chat_update(func: Any) -> Any:
+    """Serialize turns in one Telegram chat while allowing other chats concurrently."""
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Any:
+        chat_id = update.effective_chat.id if update.effective_chat else None
+        if chat_id is None:
+            return await func(update, context)
+        with _telegram_chat_locks_lock:
+            lock = _telegram_chat_locks.setdefault(chat_id, asyncio.Lock())
+        async with lock:
+            return await func(update, context)
     return wrapper
 
 
@@ -1145,10 +1194,9 @@ def _resolve_target_chat_id(update: Update, user_id: int) -> Optional[str]:
             )
             return mapped
 
-        sender = msg.reply_to_message.from_user
-        if sender and sender.is_bot:
-            session = sessions.get(user_id)
-            return session.chat_id
+        # Do not fall back to the user's shared session for an unmapped bot
+        # reply. The message ID is not sufficient to prove the recipient/chat
+        # relationship and could expose another conversation.
 
     # ---- (3): plain message, fall back to last outbound within TTL ----
     if telegram_chat_id is None:
@@ -1252,6 +1300,7 @@ def telegram_error_message(error: Exception, operation: str) -> str:
     return f"❌ {operation.capitalize()} failed ({type(error).__name__}). Check bridge logs."
 
 
+@serialize_chat_update
 @authorized
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
@@ -1325,6 +1374,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
 
 
+@serialize_chat_update
 @authorized
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Download the largest photo, upload to OWUI, attach to a new chat."""
@@ -1342,7 +1392,6 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         file_bytes = bytes(await tg_file.download_as_bytearray())
         file_id = await owui.upload_file(file_bytes, f"tg-{photo.file_unique_id}.jpg")
         log.info("Uploaded photo, OWUI file_id=%s (%d bytes)", file_id, len(file_bytes))
-        image_data_url = "data:image/jpeg;base64," + base64.b64encode(file_bytes).decode("ascii")
 
         chat_id, assistant_message_id, user_message = await owui.new_chat(
             model.name, caption, file_ids=[file_id],
@@ -1354,7 +1403,6 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             file_ids=[file_id],
             assistant_message_id=assistant_message_id,
             user_message=user_message,
-            image_data_url=image_data_url,
             stream=True,
         )
         last_tg_msg_id = await _stream_reply_to_telegram(
@@ -1374,6 +1422,9 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 # ---------------------------------------------------------------------------
 # Lifecycle hooks & entry point
 # ---------------------------------------------------------------------------
+_model_retry_task: Optional[asyncio.Task[Any]] = None
+
+
 async def post_init(app: Application) -> None:
     """
     Resolve the model before the bot starts processing messages.
@@ -1381,15 +1432,23 @@ async def post_init(app: Application) -> None:
     If the configured agent is unavailable, the bot remains unhealthy rather
     than silently selecting a different model.
     """
+    global _model_retry_task
     log.info("Resolving DEFAULT_MODEL…")
     try:
         resolved = await resolve_model()
         set_current_model(resolved)
         log.info("✓ Model resolved: %s", resolved)
-    except Exception as e:
-        log.error("Model resolution failed (%s)", type(e).__name__)
+    except httpx.HTTPStatusError as e:
+        log.error(
+            "Model resolution failed: upstream HTTP %s",
+            e.response.status_code,
+        )
         log.error("The bot will remain unhealthy and retry DEFAULT_MODEL validation.")
-        app.create_task(_retry_model_resolution())
+        _model_retry_task = app.create_task(_retry_model_resolution())
+    except Exception as e:
+        log.error("Model resolution failed: %s (%s)", str(e), type(e).__name__)
+        log.error("The bot will remain unhealthy and retry DEFAULT_MODEL validation.")
+        _model_retry_task = app.create_task(_retry_model_resolution())
 
 
 async def _retry_model_resolution() -> None:
@@ -1403,9 +1462,19 @@ async def _retry_model_resolution() -> None:
 
         try:
             resolved = await resolve_model()
+        except httpx.HTTPStatusError as e:
+            log.warning(
+                "Configured model validation retry failed with upstream HTTP %s; "
+                "retrying in %s seconds.",
+                e.response.status_code,
+                int(delay),
+            )
+            delay = min(delay * 2, MODEL_RETRY_MAX_DELAY)
+            continue
         except Exception as e:
             log.warning(
-                "Configured model validation retry failed (%s); retrying in %s seconds.",
+                "Configured model validation retry failed: %s (%s); retrying in %s seconds.",
+                str(e),
                 type(e).__name__,
                 int(delay),
             )
@@ -1417,6 +1486,18 @@ async def _retry_model_resolution() -> None:
                 _current_model = resolved
         log.info("✓ Model resolved after retry: %s", current_model())
         return
+
+
+async def post_shutdown(app: Application) -> None:
+    global _model_retry_task
+    task = _model_retry_task
+    _model_retry_task = None
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 
 def main() -> None:
@@ -1445,7 +1526,9 @@ def main() -> None:
     app = (
         Application.builder()
         .token(TELEGRAM_BOT_TOKEN)
+        .concurrent_updates(4)
         .post_init(post_init)
+        .post_shutdown(post_shutdown)
         .build()
     )
 

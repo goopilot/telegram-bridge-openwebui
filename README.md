@@ -173,6 +173,12 @@ All configuration is via environment variables (see [`.env.example`](.env.exampl
 
 At startup the bridge validates that Open WebUI is version 0.13.5 or newer, then validates `DEFAULT_MODEL` against the models available to its API key. Older versions do not provide the saved-chat task contract required for native tool execution. If validation fails temporarily, readiness remains 503 while the bridge retries with backoff; it never silently chooses another model. The selected Open WebUI model supplies its system prompt and generation settings; the bridge reads its configured tool IDs, feature defaults, filters, and machine metadata for server-side tool execution.
 
+The bridge shows live saved-response snapshots when Open WebUI publishes partial
+deltas (for example, deployments with Redis-backed response state). On standalone
+Open WebUI deployments that publish no deltas, Telegram may remain on the
+processing placeholder until the saved assistant message reaches `done: true`;
+the final snapshot is then sent normally.
+
 ### Bare-metal / non-Docker run
 
 ```bash
@@ -182,6 +188,28 @@ pip install -r requirements.txt
 export $(grep -v '^#' .env | xargs)
 python telegram_bot.py
 ```
+
+### macOS autostart with launchd
+
+The LaunchAgent runs the bridge's existing Python virtualenv and reads the
+private `.env` file at startup. It starts at user login, stays running while
+the `.env` file on `/Volumes/Data` is available, and writes logs under
+`~/Library/Logs/local-ai-agent/`.
+
+```bash
+sh ../launchd/start-telegram-bridge.sh
+launchctl list | grep com.local-ai-agent.telegram-bridge
+curl http://127.0.0.1:8088/health
+```
+
+Stop and remove the LaunchAgent with:
+
+```bash
+sh ../launchd/stop-telegram-bridge.sh
+```
+
+The LaunchAgent and wrapper are under `../launchd/` and use this machine's
+`/Volumes/Data` workspace path. Update their paths if the workspace is moved.
 
 ## Commands
 

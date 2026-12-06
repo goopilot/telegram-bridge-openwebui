@@ -157,6 +157,19 @@ class RoutingTests(unittest.TestCase):
             )
             self.assertIsNone(store.get_last_outbound_for(7, 200, 60))
 
+    def test_last_outbound_map_survives_store_reload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sessions.json"
+            store = bridge.SessionStore(str(path))
+            store.remember_last_outbound_for(7, 100, 25, "owui-chat")
+
+            reopened = bridge.SessionStore(str(path))
+
+            self.assertEqual(
+                reopened.get_last_outbound_for(7, 100, 60)["owui_chat_id"],
+                "owui-chat",
+            )
+
 
 class AuthorizationTests(unittest.IsolatedAsyncioTestCase):
     async def test_empty_allowlist_denies_access_and_blocks_startup(self):
@@ -183,6 +196,23 @@ class AuthorizationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class OpenWebUIRequestTests(unittest.IsolatedAsyncioTestCase):
+    def test_pending_tool_approval_is_detected(self):
+        self.assertTrue(
+            bridge._pending_tool_approval(
+                {"done": True, "status": "awaiting_approval"}
+            )
+        )
+        self.assertTrue(
+            bridge._pending_tool_approval(
+                {"done": True, "content": "A tool call is pending approval"}
+            )
+        )
+        self.assertFalse(
+            bridge._pending_tool_approval(
+                {"done": True, "content": "Completed"}
+            )
+        )
+
     async def test_post_init_schedules_retry_after_initial_validation_failure(self):
         app = Mock()
         with patch.object(
